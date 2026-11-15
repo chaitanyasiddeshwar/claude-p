@@ -198,6 +198,31 @@ function stripImages(j) {
   return n;
 }
 
+// llama.cpp's Qwen chat template (minja) raises on any content-array item that isn't a clean
+// text/image/video/tool block: a bare string element, a {"type":"text"} with no text key, or an
+// unknown block type all 500 the whole request ("Unexpected item type in content." / parse errors).
+// Claude Code + big MCP skills (e.g. REA) occasionally emit such items, so normalize every content
+// item into a template-safe shape before forwarding. Runs for all self-hosted servers.
+const HANDLED = new Set(['text','image','image_url','video','document','tool_use','tool_result','thinking','redacted_thinking']);
+function sanitizeContent(j) {
+  const fix = (content) => {
+    if (typeof content === 'string' || content == null) return content;
+    if (!Array.isArray(content)) return content;
+    return content.flatMap((c) => {
+      if (typeof c === 'string') return [{ type: 'text', text: c }];      // bare string element
+      if (!c || typeof c !== 'object') return [];                          // drop null/number/bool
+      if (c.type === 'tool_result' && Array.isArray(c.content)) return [{ ...c, content: fix(c.content) }];
+      if (c.type === 'text' || 'text' in c) {                              // text block: force string text
+        return [{ ...c, type: 'text', text: typeof c.text === 'string' ? c.text : (c.text == null ? '' : String(c.text)) }];
+      }
+      if (HANDLED.has(c.type) || 'image' in c || 'image_url' in c || 'video' in c) return [c];
+      return [{ type: 'text', text: JSON.stringify(c) }];                  // unknown block -> render as text
+    });
+  };
+  if (Array.isArray(j.messages)) for (const m of j.messages) m.content = fix(m.content);
+  if (Array.isArray(j.system)) j.system = fix(j.system);
+}
+
 // ---------- proxy ----------
 let currentModel = process.env.CLAUDE_P_START_MODEL || 'local';
 let lastActivity = Date.now();
@@ -359,6 +384,7 @@ const server = http.createServer(async (req, res) => {
           j.model = model;
           if (!/^~?anthropic\//.test(model)) hoistSystemMessages(j);
           const _srv = serverFor(model);
+          if (_srv) sanitizeContent(j);
           if (_srv && !_srv.vision) { const n = stripImages(j); if (n) log('stripped', n, 'image/document block(s) for text-only', model); }
           body = JSON.stringify(j);
         }
