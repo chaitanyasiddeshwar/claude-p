@@ -31,6 +31,10 @@ let watching = ''
 let lastSize = -1
 let lastSeen = 0
 let lastErr = ''
+// Whether the pane sticks to the newest line. The reader scrolling up pauses
+// it (so they can read back over history); scrolling back to the bottom
+// resumes it. Starts pinned to the tail.
+let follow = true
 
 // Reopen and focus the pane. Closing it (the surface's close, e.g. ctrl+x on its
 // tab) is enough; either command runs this to bring it back.
@@ -91,6 +95,14 @@ export const register: Register = on => {
       lastSeen = seen
       if (added === '') return
       await update($, body, prev => (prev + added).slice(-KEEP_CHARS))
+      // Follow the tail unless the reader has scrolled up to review history.
+      if (follow) {
+        try {
+          await $.ui.scroll({ in: PANE, to: 'end' })
+        } catch {
+          // no surface / pane closed — ignore; it catches up on reopen
+        }
+      }
     })
 
     return next(e)
@@ -100,27 +112,49 @@ export const register: Register = on => {
   on('command.run', { command: 'thinkingwindow' }, reopen)
   on('command.run', { command: 'thinking' }, reopen)
 
+  // Track whether the reader is pinned to the bottom. Only the person's own
+  // scrolling flips it; our own follow-scroll (origin 'plugin') is ignored, so
+  // tailing never fights a reader who has scrolled up.
+  on('ui.scroll', { requestId: PANE }, async ($, e, next) => {
+    if (e.origin.kind === 'person') {
+      // At (or within a row of) the bottom once the window's last visible row
+      // reaches the tree's end.
+      follow = e.offset + e.bodyRows >= e.contentRows - 1
+    }
+    return next(e)
+  })
+
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const { Box, Text } = $.ui.resolve(e)
     const text = await read($, body)
-    const room = Math.max(1, (e.viewport?.rows ?? 24) - 2)
-    const lines = text.split('\n')
-    const shown = lines.slice(-room)
 
+    if (text === '') {
+      return (
+        <Box flexDirection="column">
+          <Text dimColor>Waiting for the model to think…</Text>
+          <Text dimColor>watching {watching || '(path not set)'}</Text>
+          <Text dimColor>
+            size {lastSize} · seen {lastSeen}
+            {lastErr ? ` · ${lastErr}` : ''}
+          </Text>
+        </Box>
+      )
+    }
+
+    // Render the whole held buffer inside a scroll box: the surface windows it,
+    // so the wheel and the arrow/Page/Home/End keys scroll it while the pane is
+    // focused. A one-line header above stays put and shows whether we're tailing.
+    const lines = text.split('\n')
     return (
       <Box flexDirection="column">
-        {text === '' ? (
-          <Box flexDirection="column">
-            <Text dimColor>Waiting for the model to think…</Text>
-            <Text dimColor>watching {watching || '(path not set)'}</Text>
-            <Text dimColor>
-              size {lastSize} · seen {lastSeen}
-              {lastErr ? ` · ${lastErr}` : ''}
-            </Text>
-          </Box>
-        ) : (
-          shown.map((line, i) => <Text key={String(i)}>{line === '' ? ' ' : line}</Text>)
-        )}
+        <Text dimColor>
+          {follow ? '● live — tailing' : '⏸ paused — End or scroll down to resume'}
+        </Text>
+        <Box overflowY="scroll">
+          {lines.map((line, i) => (
+            <Text key={String(i)}>{line === '' ? ' ' : line}</Text>
+          ))}
+        </Box>
       </Box>
     )
   })
