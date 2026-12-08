@@ -14,11 +14,27 @@ $defaultModel = 'via-claude/local'
 
 # --thinking: self-hosted models' thinking can't render in Claude Code's TUI (it needs an Anthropic-signed
 # envelope). The router tees live thinking to thinking.log; this watches it. Run it in a second terminal.
+# claude-p opens this viewer by itself (CLAUDE_P_THINK_AUTO=1) for self-hosted models; see "thinking window" below.
+$thinkPid = Join-Path $dir 'thinking.pid'
 if ($args -contains '--thinking') {
     $log = Join-Path $dir 'thinking.log'
     if (-not (Test-Path $log)) { New-Item -ItemType File $log -Force | Out-Null }
+    $auto = $env:CLAUDE_P_THINK_AUTO -eq '1'
+    try { $Host.UI.RawUI.WindowTitle = 'claude-p thinking' } catch {}
+    # Widen the console: conhost opens this at a tiny default width, which wraps the
+    # streamed thinking to ~1 word per line (reads vertically). Grow the buffer first
+    # (WindowSize can't exceed it), then the window, clamped to the physical max.
+    try {
+        $ui = $Host.UI.RawUI
+        $w = [Math]::Min(120, $ui.MaxPhysicalWindowSize.Width)
+        $h = [Math]::Min(45,  $ui.MaxPhysicalWindowSize.Height)
+        $ui.BufferSize = New-Object Management.Automation.Host.Size($w, 9000)
+        $ui.WindowSize = New-Object Management.Automation.Host.Size($w, $h)
+    } catch {}
+    if ($auto) { [IO.File]::WriteAllText($thinkPid, "$PID") }   # so the last claude-p session can close it
     Write-Host "Watching $log  (Ctrl+C to stop). Thinking appears here as the model streams it." -ForegroundColor Cyan
-    Get-Content -Path $log -Tail 20 -Wait
+    if ($auto) { Write-Host "Opened by claude-p; closes when the last claude-p session exits." -ForegroundColor DarkGray }
+    Get-Content -Path $log -Tail $(if ($auto) { 0 } else { 20 }) -Wait -Encoding UTF8
     exit 0
 }
 
@@ -141,11 +157,40 @@ $env:CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = '1'
 $env:ENABLE_CLAUDEAI_MCP_SERVERS   = 'false'
 if ($ctx) { $env:CLAUDE_CODE_MAX_CONTEXT_TOKENS = "$ctx" } else { Remove-Item Env:CLAUDE_CODE_MAX_CONTEXT_TOKENS -ErrorAction SilentlyContinue }
 
+# ---- thinking window ----
+# Claude Code can't render a self-hosted model's thinking inline (see CLAUDE.md), so open a separate viewer
+# window that tails thinking.log. One window serves all sessions; it closes when the last session exits.
+# It uses classic conhost, not Windows Terminal. Opt out: config.json "thinkingWindow": false, or CLAUDE_P_NO_THINK_WINDOW=1.
+function Get-ThinkViewer {
+    try { $vp = [int](Get-Content $thinkPid -Raw -ErrorAction Stop).Trim(); return Get-Process -Id $vp -ErrorAction Stop } catch { return $null }
+}
+$isPrint = ($ClaudeArgs -contains '-p') -or ($ClaudeArgs -contains '--print')
+$wantThinkWin = $selfHosted -and -not $isPrint -and -not $env:CLAUDE_P_NO_THINK_WINDOW -and
+                -not ($userCfg -and $userCfg.PSObject.Properties['thinkingWindow'] -and $userCfg.thinkingWindow -eq $false)
+if ($wantThinkWin -and -not (Get-ThinkViewer)) {
+    try {
+        $env:CLAUDE_P_THINK_AUTO = '1'   # inherited by the viewer only; removed again below
+        Start-Process -FilePath 'conhost.exe' -ArgumentList "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" --thinking" | Out-Null
+    } catch { Write-Warning "Could not open the thinking window: $_. Run 'claude-p --thinking' in another terminal." }
+    finally { Remove-Item Env:CLAUDE_P_THINK_AUTO -ErrorAction SilentlyContinue }
+}
+
 Write-Host "claude-p -> $model  (switch with /model)" -ForegroundColor Green
 try {
     & claude @ClaudeArgs
     $code = $LASTEXITCODE
 } finally {
-    try { $null = Invoke-WebRequest "$router/detach" -Method Post -UseBasicParsing -TimeoutSec 15 } catch {}
+    $left = $null
+    try { $left = (Invoke-WebRequest "$router/detach" -Method Post -UseBasicParsing -TimeoutSec 15).Content } catch {}
+    # Last session gone: close the auto-opened thinking window (a manual `claude-p --thinking` writes no pid file).
+    # Count live claude-p launcher processes rather than trusting the router's attach count, which drifts
+    # when a session's window is closed with X (no detach).
+    $others = @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.ProcessId -ne $PID -and "$($_.CommandLine)" -like '*claude-p.ps1*' -and "$($_.CommandLine)" -notlike '*--thinking*' })
+    if ($others.Count -eq 0 -or "$left".Trim() -eq '0') {
+        $v = Get-ThinkViewer
+        if ($v) { Stop-Process -Id $v.Id -Force -ErrorAction SilentlyContinue }
+        Remove-Item $thinkPid -ErrorAction SilentlyContinue
+    }
 }
 exit $code

@@ -21,3 +21,4 @@ router.log
 last-request.json
 node_modules/
 thinking.log
+thinking.pid
