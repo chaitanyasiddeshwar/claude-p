@@ -17,11 +17,20 @@ const body = atom({ plugin: 'thinking-pane', key: 'text' } as const, '', {
 })
 
 // thinking.log sits two levels up from this mod folder
-// (<claude-p>/mods/thinking-pane -> <claude-p>/thinking.log).
+// (<claude-p>/mods/thinking-pane -> <claude-p>/thinking.log). Normalize to forward
+// slashes first: a mixed-separator path (backslash root + appended "/…") can make
+// $.fs reject the read, which would leave the pane stuck on "Waiting".
 export function logPathFrom(root: string): string {
-  const base = root.replace(/[\\/][^\\/]+[\\/][^\\/]+$/, '')
+  const base = root.replace(/\\/g, '/').replace(/\/[^/]+\/[^/]+$/, '')
   return `${base}/thinking.log`
 }
+
+// Diagnostics, shown in the placeholder so a wrong path or a failing read is
+// visible instead of a silent "Waiting" forever.
+let watching = ''
+let lastSize = -1
+let lastSeen = 0
+let lastErr = ''
 
 // Reopen and focus the pane. Closing it (the surface's close, e.g. ctrl+x on its
 // tab) is enough; either command runs this to bring it back.
@@ -34,6 +43,7 @@ async function reopen($: EngineInterface) {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     const logPath = logPathFrom($.plugin.root)
+    watching = logPath
     let seen = 0 // bytes of the log already pulled into the pane
 
     // Two names for the same thing: the one the user asked for, and a short alias.
@@ -51,26 +61,34 @@ export const register: Register = on => {
     try {
       const { size } = await $.fs.stat(logPath)
       seen = size
-    } catch {
+      lastSeen = seen
+      lastSize = size
+    } catch (err) {
       // no log yet (no self-hosted request has streamed) — start at 0
+      lastErr = `stat@start: ${(err as Error)?.message ?? err}`
     }
 
     $.clock.every(POLL_MS, async () => {
       let size: number
       try {
         ;({ size } = await $.fs.stat(logPath))
-      } catch {
+      } catch (err) {
+        lastErr = `stat: ${(err as Error)?.message ?? err}`
         return // log not there yet
       }
+      lastSize = size
+      lastErr = ''
       if (size === seen) return
       const offset = size < seen ? 0 : seen // truncated/rotated -> reread
       let added = ''
       try {
         added = await $.fs.read(logPath, { offset, length: size - offset })
-      } catch {
+      } catch (err) {
+        lastErr = `read: ${(err as Error)?.message ?? err}`
         return
       }
       seen = size
+      lastSeen = seen
       if (added === '') return
       await update($, body, prev => (prev + added).slice(-KEEP_CHARS))
     })
@@ -92,7 +110,14 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column">
         {text === '' ? (
-          <Text dimColor>Waiting for the model to think…</Text>
+          <Box flexDirection="column">
+            <Text dimColor>Waiting for the model to think…</Text>
+            <Text dimColor>watching {watching || '(path not set)'}</Text>
+            <Text dimColor>
+              size {lastSize} · seen {lastSeen}
+              {lastErr ? ` · ${lastErr}` : ''}
+            </Text>
+          </Box>
         ) : (
           shown.map((line, i) => <Text key={String(i)}>{line === '' ? ' ' : line}</Text>)
         )}

@@ -21,7 +21,7 @@ test('logPathFrom points two levels up at thinking.log', () => {
     'C:/Users/me/.claude-p/thinking.log',
   )
   expect(logPathFrom('C:\\Users\\me\\.claude-p\\mods\\thinking-pane')).toBe(
-    'C:\\Users\\me\\.claude-p/thinking.log',
+    'C:/Users/me/.claude-p/thinking.log',
   )
 })
 
