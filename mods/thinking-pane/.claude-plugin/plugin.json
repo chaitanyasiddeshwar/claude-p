@@ -1,0 +1,6 @@
+{
+  "name": "thinking-pane",
+  "version": "0.1.0",
+  "description": "Live pane showing a self-hosted model's thinking (tails thinking.log)",
+  "types": "./types/index.d.ts"
+}

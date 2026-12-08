@@ -6,7 +6,12 @@ Run **Claude Code** against **local models (llama.cpp)** and **any OpenRouter mo
 - Switch models inside Claude Code with **`/model`**. The picker lists the local model plus every OpenRouter model, with context size and price.
 - Search the long list with **`/models <words>`**, for example `/models deepseek` or `/models free`.
 - The local model is whatever server you run yourself (llama.cpp's `llama-server`, or anything else that speaks the Anthropic Messages API). claude-p only needs its URL.
-- **Thinking** from self-hosted models can't render inline in Claude Code's TUI: it only displays thinking whose signature decodes as an Anthropic "narration" envelope (it fails closed on anything else), which a self-hosted model can't produce. The thinking is still used for context. To *see* it live, the router tees it to `thinking.log`. When claude-p starts on a self-hosted model, it opens a **"claude-p thinking" window** (classic console, not Windows Terminal) that streams it. One window serves all sessions, and it closes when the last claude-p session exits. Turn it off with `"thinkingWindow": false` in config.json or `CLAUDE_P_NO_THINK_WINDOW=1`. It doesn't open for `-p` runs, or when you start on an OpenRouter model and switch with `/model`: in that case run `claude-p --thinking` (or `thinking.cmd`) yourself. Set `CLAUDE_P_NO_THINK_LOG=1` to disable the tee.
+- **Thinking** from self-hosted models can't render inline in Claude Code's TUI: it only displays thinking whose signature decodes as an Anthropic "narration" envelope (it fails closed on anything else), which a self-hosted model can't produce. The thinking is still used for context. To *see* it live, the router tees it to `thinking.log`, and claude-p shows it two ways:
+
+- **In-TUI pane (default).** On a self-hosted launch, a small bundled plugin opens a **Thinking** pane beside the chat that streams the model's reasoning. Close it any time; reopen with **`/thinkingwindow`** (or **`/thinking`**). Turn it off with `"thinkingPane": false` in config.json or `CLAUDE_P_NO_THINK_PANE=1`.
+- **Separate window (fallback).** When the pane is off, claude-p instead opens a **"claude-p thinking" window** (classic console, not Windows Terminal). One window serves all sessions and closes when the last one exits. Turn it off with `"thinkingWindow": false` or `CLAUDE_P_NO_THINK_WINDOW=1`.
+
+Neither opens for `-p` runs, or when you start on an OpenRouter model and switch to a local one with `/model`; in that case run `claude-p --thinking` (or `thinking.cmd`) yourself. Set `CLAUDE_P_NO_THINK_LOG=1` to disable the tee entirely.
 
 Windows only for now (PowerShell + cmd).
 

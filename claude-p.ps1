@@ -157,15 +157,26 @@ $env:CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = '1'
 $env:ENABLE_CLAUDEAI_MCP_SERVERS   = 'false'
 if ($ctx) { $env:CLAUDE_CODE_MAX_CONTEXT_TOKENS = "$ctx" } else { Remove-Item Env:CLAUDE_CODE_MAX_CONTEXT_TOKENS -ErrorAction SilentlyContinue }
 
-# ---- thinking window ----
-# Claude Code can't render a self-hosted model's thinking inline (see CLAUDE.md), so open a separate viewer
-# window that tails thinking.log. One window serves all sessions; it closes when the last session exits.
-# It uses classic conhost, not Windows Terminal. Opt out: config.json "thinkingWindow": false, or CLAUDE_P_NO_THINK_WINDOW=1.
+$isPrint = ($ClaudeArgs -contains '-p') -or ($ClaudeArgs -contains '--print')
+
+# ---- thinking pane (in-TUI, preferred) ----
+# The `thinking-pane` mod tails thinking.log into a pane beside the chat (no separate window to lose).
+# Loaded via --plugin-dir for self-hosted, interactive sessions; reopen it with /thinkingwindow.
+# Opt out: config.json "thinkingPane": false, or CLAUDE_P_NO_THINK_PANE=1 (then the conhost window is used instead).
+$thinkPaneDir = Join-Path $dir 'mods\thinking-pane'
+$wantThinkPane = $selfHosted -and -not $isPrint -and -not $env:CLAUDE_P_NO_THINK_PANE -and (Test-Path $thinkPaneDir) -and
+                 -not ($userCfg -and $userCfg.PSObject.Properties['thinkingPane'] -and $userCfg.thinkingPane -eq $false)
+if ($wantThinkPane) { $ClaudeArgs += @('--plugin-dir', $thinkPaneDir) }
+
+# ---- thinking window (fallback) ----
+# When the pane is off, open a separate viewer window that tails thinking.log instead (Claude Code can't
+# render a self-hosted model's thinking inline; see CLAUDE.md). One window serves all sessions; it closes
+# when the last session exits. Classic conhost, not Windows Terminal. Opt out: config.json "thinkingWindow": false,
+# or CLAUDE_P_NO_THINK_WINDOW=1.
 function Get-ThinkViewer {
     try { $vp = [int](Get-Content $thinkPid -Raw -ErrorAction Stop).Trim(); return Get-Process -Id $vp -ErrorAction Stop } catch { return $null }
 }
-$isPrint = ($ClaudeArgs -contains '-p') -or ($ClaudeArgs -contains '--print')
-$wantThinkWin = $selfHosted -and -not $isPrint -and -not $env:CLAUDE_P_NO_THINK_WINDOW -and
+$wantThinkWin = $selfHosted -and -not $isPrint -and -not $wantThinkPane -and -not $env:CLAUDE_P_NO_THINK_WINDOW -and
                 -not ($userCfg -and $userCfg.PSObject.Properties['thinkingWindow'] -and $userCfg.thinkingWindow -eq $false)
 if ($wantThinkWin -and -not (Get-ThinkViewer)) {
     try {
