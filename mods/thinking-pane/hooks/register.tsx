@@ -150,7 +150,7 @@ export const register: Register = on => {
         <Text dimColor>
           {follow ? '● live — tailing' : '⏸ paused — End or scroll down to resume'}
         </Text>
-        <Box overflowY="scroll">
+        <Box flexDirection="column" overflowY="scroll">
           {lines.map((line, i) => (
             <Text key={String(i)}>{line === '' ? ' ' : line}</Text>
           ))}
