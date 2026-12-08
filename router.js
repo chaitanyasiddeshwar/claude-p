@@ -204,6 +204,22 @@ function stripImages(j) {
 // Claude Code + big MCP skills (e.g. REA) occasionally emit such items, so normalize every content
 // item into a template-safe shape before forwarding. Runs for all self-hosted servers.
 const HANDLED = new Set(['text','image','image_url','video','document','tool_use','tool_result','thinking','redacted_thinking']);
+// Claude Code sends output_config.effort as minimal|low|medium|high|xhigh|max.
+// Self-hosted chat templates accept a smaller set (Qwen4: low|high|xhigh); an
+// unsupported value is a hard 400 ("reasoning_effort \"max\" is not supported by
+// the chat template, supported levels: low, high, xhigh"), which silently breaks
+// high-effort local turns (no answer, no thinking). Remap to the nearest level the
+// Qwen family supports. (If you add a server whose template differs, make this a
+// per-server config.)
+const EFFORT_MAP = { minimal: 'low', low: 'low', medium: 'high', high: 'high', xhigh: 'xhigh', max: 'xhigh' };
+function clampEffort(j) {
+  const oc = j.output_config;
+  if (oc && typeof oc.effort === 'string') {
+    const mapped = EFFORT_MAP[oc.effort.toLowerCase()];
+    if (mapped && mapped !== oc.effort) { log('effort', oc.effort, '->', mapped, '(self-hosted template)'); oc.effort = mapped; }
+  }
+}
+
 function sanitizeContent(j) {
   const fix = (content) => {
     if (typeof content === 'string' || content == null) return content;
@@ -384,7 +400,7 @@ const server = http.createServer(async (req, res) => {
           j.model = model;
           if (!/^~?anthropic\//.test(model)) hoistSystemMessages(j);
           const _srv = serverFor(model);
-          if (_srv) sanitizeContent(j);
+          if (_srv) { sanitizeContent(j); clampEffort(j); }
           if (_srv && !_srv.vision) { const n = stripImages(j); if (n) log('stripped', n, 'image/document block(s) for text-only', model); }
           body = JSON.stringify(j);
         }
