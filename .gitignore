@@ -22,3 +22,7 @@ last-request.json
 node_modules/
 thinking.log
 thinking.pid
+
+# mod build artifacts (engine-generated per machine)
+mods/*/.claude-plugin/types/
+mods/*/tsconfig.json
