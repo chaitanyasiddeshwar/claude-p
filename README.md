@@ -98,7 +98,7 @@ Besides `local`, you can add named servers. Each one appears in `/model` as `via
 }
 ```
 
-`keyFile` (default `<name>.key`, relative to this folder, gitignored) holds that server's API key. It is sent as `Authorization: Bearer` and only to that server. Names may only contain letters, digits, `-` and `_`.
+`model` (optional) is the model id sent to that server in place of the server's name. Use it for servers that reject unknown model ids, such as Magnitude (`"url": "http://127.0.0.1:10100/inference/anthropic", "model": "<id from magnitude models list>"`). `keyFile` (default `<name>.key`, relative to this folder, gitignored) holds that server's API key. It is sent as `Authorization: Bearer` and only to that server. Names may only contain letters, digits, `-` and `_`.
 
 Add `"ctx"` (tokens) to a server, and `localCtx` for `local`, so claude-p sets the context window correctly even when the server isn't reachable at launch. Without it, an unreachable self-hosted server makes Claude Code assume a 1M window and overflow the real one.
 

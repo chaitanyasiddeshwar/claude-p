@@ -21,12 +21,13 @@ const PORT = Number(process.env.CLAUDE_P_ROUTER_PORT || CONFIG.routerPort || 809
 // Self-hosted model servers (claude-p never starts or stops them). "local" comes from localUrl + local.key;
 // more come from config.json:  "servers": { "vast": { "url": "https://llm.example.com", "keyFile": "vast.key" } }
 // Each one appears in /model as via-claude/<name>. Key files are secrets (gitignored *.key).
-function makeServer(name, url, keyFile, keyEnv, ctx, vision) {
+function makeServer(name, url, keyFile, keyEnv, ctx, vision, model) {
   const u = new URL(url);
   return {
     name, url: u, lib: u.protocol === 'https:' ? https : http, base: u.pathname.replace(/\/+$/, ''),
     ctx: Number(ctx) || null,  // configured fallback context (tokens) used when the live /props probe fails
     vision: !!vision,  // true = a multimodal server; keep image/document blocks instead of stripping them
+    model: model ? String(model) : null,  // model id sent upstream (for servers like Magnitude that reject unknown ids)
     key() {
       if (keyEnv && process.env[keyEnv]) return process.env[keyEnv].trim();
       try { return fs.readFileSync(path.resolve(DIR, keyFile), 'utf8').trim() || null; } catch { return null; }
@@ -37,7 +38,7 @@ function makeServer(name, url, keyFile, keyEnv, ctx, vision) {
 const SERVERS = { local: makeServer('local', process.env.CLAUDE_P_LOCAL_URL || CONFIG.localUrl || 'http://127.0.0.1:8080', 'local.key', 'CLAUDE_P_LOCAL_API_KEY', CONFIG.localCtx) };
 for (const [name, c] of Object.entries(CONFIG.servers || {})) {
   if (!/^[a-z0-9_-]+$/i.test(name) || !c || !c.url) continue; // names must not look like OpenRouter ids (no '/')
-  try { SERVERS[name] = makeServer(name, c.url, c.keyFile || `${name}.key`, null, c.ctx, c.vision); } catch {}
+  try { SERVERS[name] = makeServer(name, c.url, c.keyFile || `${name}.key`, null, c.ctx, c.vision, c.model); } catch {}
 }
 const serverFor = (m) => (Object.prototype.hasOwnProperty.call(SERVERS, m) ? SERVERS[m] : m.startsWith('local/') ? SERVERS.local : null); // local/* = ids from older claude-p versions
 const srvOpts = (srv, p, timeout) => {
@@ -402,6 +403,7 @@ const server = http.createServer(async (req, res) => {
           const _srv = serverFor(model);
           if (_srv) { sanitizeContent(j); clampEffort(j); }
           if (_srv && !_srv.vision) { const n = stripImages(j); if (n) log('stripped', n, 'image/document block(s) for text-only', model); }
+          if (_srv && _srv.model) j.model = _srv.model;
           body = JSON.stringify(j);
         }
       } catch {}
