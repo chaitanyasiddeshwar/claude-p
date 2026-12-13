@@ -138,6 +138,8 @@ Engines, in the order `"engine": "auto"` (the default) tries them:
 "webSearch": { "engine": "auto", "browser": { "sites": ["google", "bing", "duckduckgo"], "port": 9223, "exe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" } }
 ```
 
+`"engine"` can also be a list, which sets exactly which engines are used and in what order. For example, `"engine": ["browser", "brave", "tavily"]` with `"browser": { "sites": ["google", "bing"] }` leaves DuckDuckGo out entirely; `brave`/`tavily` in a list count only when their key file exists.
+
 An engine that rate-limits or times out is paused for 5 minutes and the next one is tried; when none works, the model is told search is unavailable and not to keep retrying. `allowed_domains` / `blocked_domains` are honored. Each search is logged in `router.log` and shown in the thinking pane. `"webSearch": false` (or `CLAUDE_P_NO_WEB_SEARCH=1`) turns this off and passes the side request through as before. Bing's HTML page was tried and dropped: without a browser session it serves unrelated or spam results.
 
 Alternatively, an MCP search server gives the model its own search tools. Example (DuckDuckGo, no API key; needs [`uv`](https://docs.astral.sh/uv/)):

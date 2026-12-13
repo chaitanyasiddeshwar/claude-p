@@ -251,7 +251,8 @@ function sanitizeContent(j) {
 // config.json: "webSearch": { "engine": "auto", "maxResults": 8, "searxngUrl": "http://127.0.0.1:8888" }
 //   engine: auto (default) = the browser (Google, then Bing, then DuckDuckGo in a real Chrome/Edge window), then the keyed
 //           APIs that have a key file (brave.key, tavily.key), then SearXNG (if searxngUrl), then DuckDuckGo's HTML page;
-//           or one of: browser, brave, tavily, searxng, duckduckgo.  An engine that rate-limits is skipped for 5 minutes.
+//           or one of: browser, brave, tavily, searxng, duckduckgo; or a list of them in order, e.g. ["browser", "brave"]
+//           (brave/tavily in a list are used only when their key file exists).  An engine that rate-limits is skipped for 5 minutes.
 //   Keyless DuckDuckGo blocks an IP after a few quick searches (HTTP 202) for some minutes; a key makes search dependable.
 //   (Bing's HTML was tried and dropped: without a browser session it serves unrelated/spam results, worse than none.)
 //   "webSearch": false  -> pass the side request through untouched (the old behavior).
@@ -388,6 +389,10 @@ async function runWebSearch(q, tool) {
 const ENGINES = { browser: (q) => theBrowser().search(q), brave: searchBrave, tavily: searchTavily, duckduckgo: searchDuckDuckGo, searxng: searchSearxng };
 const cooldown = {};   // engine -> time until which it is skipped (it rate-limited us)
 function engineOrder() {
+  // a list names the engines and their order (keyed ones without their key file are left out)
+  if (Array.isArray(WS.engine)) {
+    return WS.engine.map((x) => String(x).toLowerCase()).filter((x) => (x !== 'brave' || keyFileText('brave.key')) && (x !== 'tavily' || keyFileText('tavily.key')));
+  }
   const e = String(WS.engine || 'auto').toLowerCase();
   if (e !== 'auto') return [e];
   return ['browser', ...(keyFileText('brave.key') ? ['brave'] : []), ...(keyFileText('tavily.key') ? ['tavily'] : []), ...(WS.searxngUrl ? ['searxng'] : []), 'duckduckgo'];
