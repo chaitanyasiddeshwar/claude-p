@@ -14,6 +14,9 @@ config.json
 # ---- Claude Code config dir used by claude-p (sessions, history, OAuth credentials) ----
 config/
 
+# ---- the web-search browser's own Chrome profile (cookies, sign-ins) ----
+browser-profile/
+
 # ---- Runtime caches, logs, debug dumps ----
 models.json
 router.log

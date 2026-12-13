@@ -9,5 +9,5 @@
       "ctx": 131072
     }
   },
-  "webSearch": { "engine": "auto", "maxResults": 8 }
+  "webSearch": { "engine": "auto", "maxResults": 8, "browser": { "sites": ["google", "bing", "duckduckgo"] } }
 }

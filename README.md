@@ -122,6 +122,7 @@ Engines, in the order `"engine": "auto"` (the default) tries them:
 
 | engine | needs | notes |
 |---|---|---|
+| `browser` | Chrome or Edge installed | **default.** Searches Google, then Bing, then DuckDuckGo in a real browser window (see below) |
 | `brave` | `brave.key` (Brave Search API key, [api-dashboard.search.brave.com](https://api-dashboard.search.brave.com)) | used first when the key file exists |
 | `tavily` | `tavily.key` ([app.tavily.com](https://app.tavily.com), free tier) | next when the key file exists |
 | `searxng` | `"searxngUrl"` in `webSearch` (your own SearXNG, `format: json` enabled) | next when set |
@@ -129,6 +130,12 @@ Engines, in the order `"engine": "auto"` (the default) tries them:
 
 ```json
 "webSearch": { "engine": "auto", "maxResults": 8, "searxngUrl": "http://127.0.0.1:8888" }
+```
+
+**The browser engine** (`browser-search.js`). On the first search the router starts Chrome (else Edge) with its own profile, `browser-profile\` in this folder (gitignored), and the DevTools protocol on `127.0.0.1:9223`. Chrome refuses remote control of your everyday profile, so it is a separate one; sign in to Google there once if you want. The window starts minimized, each site gets its own tab, and the query is **typed** into the site's search box: search engines serve unrelated or spam results to a fresh profile that jumps straight to a `/search?q=` URL, but normal results to a typed query. When a site shows a captcha or consent page, the window comes up with that tab so you can deal with it; meanwhile searches go on to the next site, and that site is used again once its tab has left the captcha. Solve Google's captcha once and the profile keeps the cookie. The browser closes when the router does (the last claude-p session exits). About 1-4 s per search.
+
+```json
+"webSearch": { "engine": "auto", "browser": { "sites": ["google", "bing", "duckduckgo"], "port": 9223, "exe": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" } }
 ```
 
 An engine that rate-limits or times out is paused for 5 minutes and the next one is tried; when none works, the model is told search is unavailable and not to keep retrying. `allowed_domains` / `blocked_domains` are honored. Each search is logged in `router.log` and shown in the thinking pane. `"webSearch": false` (or `CLAUDE_P_NO_WEB_SEARCH=1`) turns this off and passes the side request through as before. Bing's HTML page was tried and dropped: without a browser session it serves unrelated or spam results.

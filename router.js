@@ -249,12 +249,26 @@ function sanitizeContent(j) {
 // the search from this machine (DuckDuckGo's HTML page, no key; or a SearXNG instance) and replies in Anthropic's
 // shape. The main model then sees "Links: [...]" plus the snippets, exactly as with Anthropic's own search.
 // config.json: "webSearch": { "engine": "auto", "maxResults": 8, "searxngUrl": "http://127.0.0.1:8888" }
-//   engine: auto (default) = the keyed APIs that have a key file (brave.key, tavily.key), then SearXNG (if searxngUrl),
-//           then DuckDuckGo; or one of: brave, tavily, searxng, duckduckgo.  An engine that rate-limits is skipped for 5 minutes.
+//   engine: auto (default) = the browser (Google, then Bing, then DuckDuckGo in a real Chrome/Edge window), then the keyed
+//           APIs that have a key file (brave.key, tavily.key), then SearXNG (if searxngUrl), then DuckDuckGo's HTML page;
+//           or one of: browser, brave, tavily, searxng, duckduckgo.  An engine that rate-limits is skipped for 5 minutes.
 //   Keyless DuckDuckGo blocks an IP after a few quick searches (HTTP 202) for some minutes; a key makes search dependable.
 //   (Bing's HTML was tried and dropped: without a browser session it serves unrelated/spam results, worse than none.)
 //   "webSearch": false  -> pass the side request through untouched (the old behavior).
+//   browser: { "sites": ["google","bing","duckduckgo"], "exe": "<chrome.exe or msedge.exe>", "port": 9223, "profileDir": "<folder>" }
+//            the "browser" engine (first in auto): searches in a real Chrome/Edge window, see browser-search.js
 const WS = CONFIG.webSearch === false || process.env.CLAUDE_P_NO_WEB_SEARCH ? null : { engine: 'auto', maxResults: 8, ...(CONFIG.webSearch || {}) };
+let browserSearch = null;   // made on the first browser search
+function theBrowser() {
+  if (!browserSearch) {
+    const { BrowserSearch } = require('./browser-search');
+    const b = WS.browser || {};
+    browserSearch = new BrowserSearch({ dir: DIR, port: b.port, exe: b.exe, profileDir: b.profileDir && path.resolve(DIR, b.profileDir), sites: b.sites,
+      log: (...a) => log(...a),
+      notify: (m) => { log('browser search:', m); thinkWrite(`\n[${new Date().toLocaleTimeString()}] browser search: ${m}\n`); } });
+  }
+  return browserSearch;
+}
 const keyFileText = (name) => { try { return fs.readFileSync(path.join(DIR, name), 'utf8').trim() || null; } catch { return null; } };
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36';
 
@@ -371,12 +385,12 @@ async function runWebSearch(q, tool) {
   return { engine, results };
 }
 
-const ENGINES = { brave: searchBrave, tavily: searchTavily, duckduckgo: searchDuckDuckGo, searxng: searchSearxng };
+const ENGINES = { browser: (q) => theBrowser().search(q), brave: searchBrave, tavily: searchTavily, duckduckgo: searchDuckDuckGo, searxng: searchSearxng };
 const cooldown = {};   // engine -> time until which it is skipped (it rate-limited us)
 function engineOrder() {
   const e = String(WS.engine || 'auto').toLowerCase();
   if (e !== 'auto') return [e];
-  return [...(keyFileText('brave.key') ? ['brave'] : []), ...(keyFileText('tavily.key') ? ['tavily'] : []), ...(WS.searxngUrl ? ['searxng'] : []), 'duckduckgo'];
+  return ['browser', ...(keyFileText('brave.key') ? ['brave'] : []), ...(keyFileText('tavily.key') ? ['tavily'] : []), ...(WS.searxngUrl ? ['searxng'] : []), 'duckduckgo'];
 }
 // Try the engines in order; the first that returns results wins. Empty results fall through too (a soft block looks like that).
 async function searchChain(q) {
@@ -388,8 +402,9 @@ async function searchChain(q) {
     if (!fn) { errors.push(`${name}: unknown engine`); continue; }
     if (cooldown[name] > Date.now()) { errors.push(`${name}: blocked or rate-limited a moment ago, paused for another ${Math.ceil((cooldown[name] - Date.now()) / 60000)} min`); continue; }
     try {
-      const results = await fn(q);
-      if (results.length) return { engine: name, results };
+      const got = await fn(q);
+      const results = Array.isArray(got) ? got : got.results;
+      if (results.length) return { engine: Array.isArray(got) ? name : `${name}: ${got.site}`, results };
       empty = empty || name;
       errors.push(`${name}: no results`);
     } catch (e) {
@@ -643,6 +658,7 @@ const server = http.createServer(async (req, res) => {
 
 async function shutdown() {
   server.close();
+  if (browserSearch) await Promise.race([browserSearch.close(), new Promise((r) => setTimeout(r, 3000))]);   // the search browser goes with the router
   process.exit(0);
 }
 process.on('SIGINT', shutdown);
