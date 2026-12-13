@@ -8,5 +8,6 @@
       "keyFile": "vast.key",
       "ctx": 131072
     }
-  }
+  },
+  "webSearch": { "engine": "auto", "maxResults": 8 }
 }

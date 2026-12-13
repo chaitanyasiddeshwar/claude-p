@@ -87,6 +87,8 @@ Inside a session: `/model` to switch, `/models <words>` to search.
 | (file `local.key`) | `CLAUDE_P_LOCAL_API_KEY` | none | API key for the local server, sent as `Authorization: Bearer` (e.g. llama-server `--api-key` on a remote GPU) |
 | `servers` | none | none | more self-hosted servers, see below |
 | `localCtx` | none | live probe | fallback context (tokens) for `local` when its `/props` probe fails |
+| `webSearch` | `CLAUDE_P_NO_WEB_SEARCH=1` (off) | `{ "engine": "auto" }` | local web search for Claude Code's `WebSearch` tool, see [Web search](#web-search) |
+| (files `brave.key`, `tavily.key`) | none | none | optional search API keys (gitignored) |
 
 ### More self-hosted servers
 
@@ -104,13 +106,34 @@ Add `"ctx"` (tokens) to a server, and `localCtx` for `local`, so claude-p sets t
 
 **Context limit and `/model`:** Claude Code reads the context window once, at launch, from `CLAUDE_CODE_MAX_CONTEXT_TOKENS`. claude-p sets it from the launch model's server (live `/props`, else `ctx`). Switching with `/model` **mid-session does not change it**. So if you launch on a self-hosted model (e.g. 131k) and switch to a 1M OpenRouter model, you stay capped at 131k; switching the other way would overflow. To change the limit, relaunch with `--model <id>`. Switching among models with the same window (e.g. `local` and `vast`, both 131k) is always fine.
 
-**Images with a text-only model:** `WebSearch`/`WebFetch` and image input assume Anthropic's server-side tools, which don't exist behind a non-Anthropic backend. If a message carries an image (a pasted screenshot, an image-returning tool) the router strips `image`/`document` blocks before forwarding to a self-hosted server and replaces them with a text placeholder, so a text-only model (e.g. a coder model with no `mmproj`) doesn't 500. If a server *is* multimodal, add `"vision": true` to its entry to keep images intact.
+**Images with a text-only model:** If a message carries an image (a pasted screenshot, an image-returning tool) the router strips `image`/`document` blocks before forwarding to a self-hosted server and replaces them with a text placeholder, so a text-only model (e.g. a coder model with no `mmproj`) doesn't 500. If a server *is* multimodal, add `"vision": true` to its entry to keep images intact.
 
-Debug: set `CLAUDE_P_DEBUG=1` before starting the router to save the last `/v1/messages` request body to `last-request.json`. The router log is `router.log`.
+Debug: set `CLAUDE_P_DEBUG=1` before starting the router to save the last `/v1/messages` request body to `last-request.json`, or `CLAUDE_P_DEBUG_DIR=<folder>` to keep every request body (numbered). The router log is `router.log`.
+
+The context size shown in `/model` and used at launch comes from the server's `/props` (llama-server and Strata both serve it); the name shown is its `model_alias` (llama-server `-a`, Strata's model id) when it has one, else the model file name.
 
 ## Web search
 
-`WebSearch`/`WebFetch` are Anthropic **server-side** tools; Claude Code drops them when pointed at a non-Anthropic backend, so self-hosted and OpenRouter models get no search. Give them one with an MCP search server, which is backend-agnostic. Example (DuckDuckGo, no API key; needs [`uv`](https://docs.astral.sh/uv/)):
+Claude Code's `WebSearch` tool works in claude-p, for every model (self-hosted and OpenRouter): **the router runs the search on this machine.**
+
+`WebSearch` is an Anthropic *server-side* tool. For each search, Claude Code sends a side request whose only tool is `{"type":"web_search_20250305"}` and whose prompt is "Perform a web search for the query: …", and expects the API to search and answer with `server_tool_use` + `web_search_tool_result` blocks. A self-hosted server can't do that (it answers with no results). The router recognizes that side request, searches, and answers in Anthropic's shape, so the main model gets `Links: [...]` plus the result snippets, as with Anthropic's own search. (`WebFetch` already runs in Claude Code itself and needs nothing.)
+
+Engines, in the order `"engine": "auto"` (the default) tries them:
+
+| engine | needs | notes |
+|---|---|---|
+| `brave` | `brave.key` (Brave Search API key, [api-dashboard.search.brave.com](https://api-dashboard.search.brave.com)) | used first when the key file exists |
+| `tavily` | `tavily.key` ([app.tavily.com](https://app.tavily.com), free tier) | next when the key file exists |
+| `searxng` | `"searxngUrl"` in `webSearch` (your own SearXNG, `format: json` enabled) | next when set |
+| `duckduckgo` | nothing | keyless fallback. Good results, but it blocks an IP for some minutes after a handful of quick searches |
+
+```json
+"webSearch": { "engine": "auto", "maxResults": 8, "searxngUrl": "http://127.0.0.1:8888" }
+```
+
+An engine that rate-limits or times out is paused for 5 minutes and the next one is tried; when none works, the model is told search is unavailable and not to keep retrying. `allowed_domains` / `blocked_domains` are honored. Each search is logged in `router.log` and shown in the thinking pane. `"webSearch": false` (or `CLAUDE_P_NO_WEB_SEARCH=1`) turns this off and passes the side request through as before. Bing's HTML page was tried and dropped: without a browser session it serves unrelated or spam results.
+
+Alternatively, an MCP search server gives the model its own search tools. Example (DuckDuckGo, no API key; needs [`uv`](https://docs.astral.sh/uv/)):
 
 ```
 # writes to claude-p's own config dir, not your main `claude`

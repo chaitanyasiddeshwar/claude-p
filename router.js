@@ -148,7 +148,8 @@ function srvProps(srv) {
       try {
         const j = JSON.parse(d);
         const n_ctx = j.default_generation_settings && j.default_generation_settings.n_ctx;
-        resolve(n_ctx ? { n_ctx, model: path.basename(String(j.model_path || 'model')).replace(/\.gguf$/i, '') } : null);
+        // the served name (llama-server -a, Strata's model id) reads better than the file name (Strata's is its prepared trunk40-*.gguf)
+        resolve(n_ctx ? { n_ctx, model: j.model_alias || path.basename(String(j.model_path || 'model')).replace(/\.gguf$/i, '') } : null);
       } catch { resolve(null); }
     });
   }, () => resolve(null)));
@@ -238,6 +239,212 @@ function sanitizeContent(j) {
   };
   if (Array.isArray(j.messages)) for (const m of j.messages) m.content = fix(m.content);
   if (Array.isArray(j.system)) j.system = fix(j.system);
+}
+
+// ---------- local web search ----------
+// Claude Code's WebSearch tool is a SERVER tool: it sends a side request to the current model whose only tool is
+// {"type":"web_search_20250305"} and whose user turn is "Perform a web search for the query: <q>", and expects the
+// API to run the search and answer with server_tool_use + web_search_tool_result (+ text) blocks. A self-hosted
+// server can't do that (it just answers with no results). So the router answers that side request itself: it runs
+// the search from this machine (DuckDuckGo's HTML page, no key; or a SearXNG instance) and replies in Anthropic's
+// shape. The main model then sees "Links: [...]" plus the snippets, exactly as with Anthropic's own search.
+// config.json: "webSearch": { "engine": "auto", "maxResults": 8, "searxngUrl": "http://127.0.0.1:8888" }
+//   engine: auto (default) = the keyed APIs that have a key file (brave.key, tavily.key), then SearXNG (if searxngUrl),
+//           then DuckDuckGo; or one of: brave, tavily, searxng, duckduckgo.  An engine that rate-limits is skipped for 5 minutes.
+//   Keyless DuckDuckGo blocks an IP after a few quick searches (HTTP 202) for some minutes; a key makes search dependable.
+//   (Bing's HTML was tried and dropped: without a browser session it serves unrelated/spam results, worse than none.)
+//   "webSearch": false  -> pass the side request through untouched (the old behavior).
+const WS = CONFIG.webSearch === false || process.env.CLAUDE_P_NO_WEB_SEARCH ? null : { engine: 'auto', maxResults: 8, ...(CONFIG.webSearch || {}) };
+const keyFileText = (name) => { try { return fs.readFileSync(path.join(DIR, name), 'utf8').trim() || null; } catch { return null; } };
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36';
+
+// The side request: every tool is a web_search server tool (the main loop never sends that alone).
+function webSearchTool(j) {
+  const tools = Array.isArray(j.tools) ? j.tools : [];
+  return tools.length && tools.every((t) => t && typeof t.type === 'string' && t.type.startsWith('web_search_')) ? tools[0] : null;
+}
+function webSearchQuery(j) {
+  const msgs = Array.isArray(j.messages) ? j.messages : [];
+  const last = [...msgs].reverse().find((m) => m.role === 'user');
+  const text = !last ? '' : typeof last.content === 'string' ? last.content : (last.content || []).filter((c) => c && c.type === 'text').map((c) => c.text).join('\n');
+  const m = /web search for the query:\s*([\s\S]+)$/i.exec(text);
+  return (m ? m[1] : text).trim();
+}
+
+function httpText(url, opts = {}, body) {
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const lib = u.protocol === 'https:' ? https : http;
+    const req = lib.request(u, { method: body ? 'POST' : 'GET', timeout: 10000, headers: { 'user-agent': UA, 'accept-language': 'en-US,en;q=0.9', ...(opts.headers || {}) } }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && (opts.hops || 0) < 3) {
+        res.resume(); resolve(httpText(new URL(res.headers.location, u).toString(), { ...opts, hops: (opts.hops || 0) + 1 })); return;
+      }
+      let d = ''; res.setEncoding('utf8');
+      res.on('data', (c) => (d += c));
+      res.on('end', () => resolve({ status: res.statusCode, text: d }));
+    });
+    req.on('error', reject);
+    req.on('timeout', () => req.destroy(new Error('timeout')));
+    req.end(body);
+  });
+}
+
+const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ', '#39': "'", '#x27': "'" };
+const unhtml = (s) => String(s).replace(/<[^>]+>/g, '').replace(/&(#x[0-9a-f]+|#\d+|\w+);/gi, (all, e) => {
+  if (ENTITIES[e.toLowerCase()]) return ENTITIES[e.toLowerCase()];
+  if (e[0] === '#') { const n = e[1].toLowerCase() === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10); return Number.isFinite(n) ? String.fromCodePoint(n) : all; }
+  return all;
+}).replace(/\s+/g, ' ').trim();
+// DuckDuckGo sometimes wraps links as //duckduckgo.com/l/?uddg=<encoded target>
+function ddgUrl(href) {
+  try {
+    const u = new URL(unhtml(href), 'https://duckduckgo.com');
+    if (/duckduckgo\.com$/.test(u.hostname) && u.pathname === '/l/' && u.searchParams.get('uddg')) return u.searchParams.get('uddg');
+    return u.toString();
+  } catch { return null; }
+}
+
+async function searchDuckDuckGo(q) {
+  const r = await httpText('https://html.duckduckgo.com/html/', { headers: { 'content-type': 'application/x-www-form-urlencoded' } }, 'q=' + encodeURIComponent(q) + '&kl=wt-wt');
+  if (r.status !== 200) throw Object.assign(new Error(`DuckDuckGo answered HTTP ${r.status}${r.status === 202 ? ' (rate-limited)' : ''}`), { limited: r.status === 202 || r.status === 429 });
+  const out = [];
+  // one result = a "result__a" title link, then (usually) a "result__snippet"
+  const blocks = r.text.split(/<div class="result results_links/).slice(1);
+  for (const b of blocks) {
+    if (/result--ad/.test(b)) continue;
+    const a = /class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/.exec(b);
+    if (!a) continue;
+    const url = ddgUrl(a[1]);
+    const sn = /class="result__snippet"[^>]*>([\s\S]*?)<\/(?:a|div)>/.exec(b);
+    if (url && /^https?:/.test(url)) out.push({ title: unhtml(a[2]), url, snippet: sn ? unhtml(sn[1]) : '' });
+  }
+  if (!out.length && /anomaly|captcha|challenge/i.test(r.text)) throw Object.assign(new Error('DuckDuckGo asked for a captcha (too many searches)'), { limited: true });
+  return out;
+}
+
+// Brave Search API (key in brave.key: https://api-dashboard.search.brave.com, free tier)
+async function searchBrave(q) {
+  const key = keyFileText('brave.key');
+  if (!key) throw new Error('no brave.key');
+  const r = await httpText(`https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(q)}&count=${Math.min(20, Number(WS.maxResults) || 8)}`, { headers: { accept: 'application/json', 'x-subscription-token': key } });
+  if (r.status !== 200) throw Object.assign(new Error(`Brave API answered HTTP ${r.status}`), { limited: r.status === 429 });
+  const j = JSON.parse(r.text);
+  return ((j.web && j.web.results) || []).map((x) => ({ title: unhtml(x.title || x.url), url: x.url, snippet: unhtml([x.description, ...(x.extra_snippets || [])].filter(Boolean).join(' ')) }));
+}
+
+// Tavily (key in tavily.key: https://app.tavily.com, free tier)
+async function searchTavily(q) {
+  const key = keyFileText('tavily.key');
+  if (!key) throw new Error('no tavily.key');
+  const r = await httpText('https://api.tavily.com/search', { headers: { 'content-type': 'application/json', authorization: `Bearer ${key}` } },
+    JSON.stringify({ query: q, max_results: Math.min(20, Number(WS.maxResults) || 8), search_depth: 'basic' }));
+  if (r.status !== 200) throw Object.assign(new Error(`Tavily answered HTTP ${r.status}`), { limited: r.status === 429 || r.status === 432 });
+  return (JSON.parse(r.text).results || []).map((x) => ({ title: unhtml(x.title || x.url), url: x.url, snippet: unhtml(x.content || '') }));
+}
+
+async function searchSearxng(q) {
+  const base = String(WS.searxngUrl || '').replace(/\/+$/, '');
+  if (!base) throw new Error('webSearch.engine is "searxng" but webSearch.searxngUrl is not set in config.json');
+  const r = await httpText(`${base}/search?q=${encodeURIComponent(q)}&format=json`, { headers: { accept: 'application/json' } });
+  if (r.status !== 200) throw new Error(`SearXNG answered HTTP ${r.status} (is format=json enabled in its settings.yml?)`);
+  return (JSON.parse(r.text).results || []).map((x) => ({ title: unhtml(x.title || x.url), url: x.url, snippet: unhtml(x.content || '') }));
+}
+
+const hostOf = (u) => { try { return new URL(u).hostname.toLowerCase(); } catch { return ''; } };
+const inDomain = (host, d) => { d = String(d).toLowerCase().replace(/^\*?\./, ''); return host === d || host.endsWith('.' + d); };
+
+async function runWebSearch(q, tool) {
+  const allowed = Array.isArray(tool.allowed_domains) ? tool.allowed_domains : [];
+  const blocked = Array.isArray(tool.blocked_domains) ? tool.blocked_domains : [];
+  let query = q;
+  if (allowed.length) query += ' ' + (allowed.length === 1 ? `site:${allowed[0]}` : '(' + allowed.map((d) => `site:${d}`).join(' OR ') + ')');
+  for (const d of blocked) query += ` -site:${d}`;
+  const { engine, results: raw } = await searchChain(query);
+  const seen = new Set();
+  const results = raw.filter((r) => {
+    const h = hostOf(r.url);
+    if (!h || seen.has(r.url)) return false;
+    if (allowed.length && !allowed.some((d) => inDomain(h, d))) return false;
+    if (blocked.some((d) => inDomain(h, d))) return false;
+    seen.add(r.url); return true;
+  }).slice(0, Number(WS.maxResults) || 8);
+  return { engine, results };
+}
+
+const ENGINES = { brave: searchBrave, tavily: searchTavily, duckduckgo: searchDuckDuckGo, searxng: searchSearxng };
+const cooldown = {};   // engine -> time until which it is skipped (it rate-limited us)
+function engineOrder() {
+  const e = String(WS.engine || 'auto').toLowerCase();
+  if (e !== 'auto') return [e];
+  return [...(keyFileText('brave.key') ? ['brave'] : []), ...(keyFileText('tavily.key') ? ['tavily'] : []), ...(WS.searxngUrl ? ['searxng'] : []), 'duckduckgo'];
+}
+// Try the engines in order; the first that returns results wins. Empty results fall through too (a soft block looks like that).
+async function searchChain(q) {
+  const errors = [];
+  let empty = null;
+  const order = engineOrder();
+  for (const name of order) {
+    const fn = ENGINES[name];
+    if (!fn) { errors.push(`${name}: unknown engine`); continue; }
+    if (cooldown[name] > Date.now()) { errors.push(`${name}: blocked or rate-limited a moment ago, paused for another ${Math.ceil((cooldown[name] - Date.now()) / 60000)} min`); continue; }
+    try {
+      const results = await fn(q);
+      if (results.length) return { engine: name, results };
+      empty = empty || name;
+      errors.push(`${name}: no results`);
+    } catch (e) {
+      // rate limits, timeouts and network errors: skip this engine for 5 minutes, so a blocked engine fails fast
+      // instead of costing every later search a full timeout (a model retrying a failed search would loop on it)
+      if (e.limited || /timeout|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN/i.test(e.message)) cooldown[name] = Date.now() + 5 * 60 * 1000;
+      errors.push(`${name}: ${e.message}`);
+    }
+  }
+  if (empty) return { engine: empty, results: [] };
+  throw new Error(errors.join('; '));
+}
+
+// Reply to the side request as Anthropic's API would: server_tool_use, web_search_tool_result, then a text summary.
+async function answerWebSearch(req, res, j, tool, model) {
+  const q = webSearchQuery(j);
+  const id = 'srvtoolu_' + Math.random().toString(36).slice(2, 14);
+  let results = [], err = null, engine = String(WS.engine);
+  const t0 = Date.now();
+  try { ({ engine, results } = await runWebSearch(q, tool)); } catch (e) { err = e.message; }
+  log('web search', JSON.stringify(q), '->', err ? 'error: ' + err : `${results.length} results`, `(${engine}, ${Date.now() - t0} ms, model ${model})`);
+  thinkWrite(`\n${'─'.repeat(60)}\n[${new Date().toLocaleTimeString()}] web search (${engine}): ${q} -> ${err ? 'error: ' + err : results.length + ' results'}\n`);
+  const resultBlock = err
+    ? { type: 'web_search_tool_result', tool_use_id: id, content: { type: 'web_search_tool_result_error', error_code: 'unavailable' } }
+    : { type: 'web_search_tool_result', tool_use_id: id, content: results.map((r) => ({ type: 'web_search_result', title: r.title, url: r.url, encrypted_content: '', page_age: null })) };
+  const text = err
+    ? `The local web search for "${q}" failed: ${err}. Web search is unavailable right now: do not retry it in this turn. ` +
+      'Answer from what you know (say that you could not search), or use WebFetch on a URL you already know.'
+    : results.length
+      ? `Local web search (${engine}) for "${q}" - ${results.length} results:\n\n` +
+        results.map((r, i) => `${i + 1}. ${r.title}\n   ${r.url}${r.snippet ? '\n   ' + r.snippet : ''}`).join('\n\n') +
+        '\n\nThese are search-result snippets only; fetch a page (WebFetch) for its full text before relying on details.'
+      : `The local web search (${engine}) for "${q}" returned no results.`;
+  const usage = { input_tokens: 0, output_tokens: Math.ceil(text.length / 4), server_tool_use: { web_search_requests: 1 } };
+  const msgId = 'msg_' + Math.random().toString(36).slice(2, 14);
+  const toolUse = { type: 'server_tool_use', id, name: 'web_search', input: { query: q } };
+  if (!j.stream) {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ id: msgId, type: 'message', role: 'assistant', model: j.model, content: [toolUse, resultBlock, { type: 'text', text }], stop_reason: 'end_turn', stop_sequence: null, usage }));
+    return;
+  }
+  res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
+  const ev = (obj) => res.write(`event: ${obj.type}\ndata: ${JSON.stringify(obj)}\n\n`);
+  ev({ type: 'message_start', message: { id: msgId, type: 'message', role: 'assistant', model: j.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } });
+  ev({ type: 'content_block_start', index: 0, content_block: { ...toolUse, input: {} } });
+  ev({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: JSON.stringify({ query: q }) } });
+  ev({ type: 'content_block_stop', index: 0 });
+  ev({ type: 'content_block_start', index: 1, content_block: resultBlock });
+  ev({ type: 'content_block_stop', index: 1 });
+  ev({ type: 'content_block_start', index: 2, content_block: { type: 'text', text: '' } });
+  ev({ type: 'content_block_delta', index: 2, delta: { type: 'text_delta', text } });
+  ev({ type: 'content_block_stop', index: 2 });
+  ev({ type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage });
+  ev({ type: 'message_stop' });
+  res.end();
 }
 
 // ---------- proxy ----------
@@ -390,9 +597,11 @@ const server = http.createServer(async (req, res) => {
     for await (const c of req) chunks.push(c);
     let body = Buffer.concat(chunks).toString('utf8');
     let model = null;
+    let wsTool = null, wsReq = null;
     if (body) {
       try {
         const j = JSON.parse(body);
+        if (WS && url === '/v1/messages') { wsTool = webSearchTool(j); if (wsTool) wsReq = j; }
         if (j.model) {
           model = String(j.model).replace(/\[1m\]$/i, '');
           if (model.startsWith(PREFIX)) model = model.slice(PREFIX.length);
@@ -411,6 +620,10 @@ const server = http.createServer(async (req, res) => {
     if (!model) model = currentModel;
     log(req.method, url, '->', model);
     if (process.env.CLAUDE_P_DEBUG && url === '/v1/messages') { try { fs.writeFileSync(path.join(DIR, 'last-request.json'), body); } catch {} }
+    // CLAUDE_P_DEBUG_DIR=<folder>: keep EVERY request body (numbered), e.g. to see what a tool's side request looks like.
+    if (process.env.CLAUDE_P_DEBUG_DIR && body) { try { fs.mkdirSync(process.env.CLAUDE_P_DEBUG_DIR, { recursive: true }); fs.writeFileSync(path.join(process.env.CLAUDE_P_DEBUG_DIR, `${Date.now()}-${url.replace(/\W+/g, '_')}.json`), body); } catch {} }
+
+    if (wsTool) { await answerWebSearch(req, res, wsReq, wsTool, model); return; }   // Claude Code's WebSearch side request: searched here
 
     const srv = serverFor(model);
     if (srv) {
