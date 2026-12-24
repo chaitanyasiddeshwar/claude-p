@@ -26,7 +26,7 @@ function makeServer(name, url, keyFile, keyEnv, ctx, vision, model) {
   return {
     name, url: u, lib: u.protocol === 'https:' ? https : http, base: u.pathname.replace(/\/+$/, ''),
     ctx: Number(ctx) || null,  // configured fallback context (tokens) used when the live /props probe fails
-    vision: !!vision,  // true = a multimodal server; keep image/document blocks instead of stripping them
+    vision: typeof vision === 'boolean' ? vision : null,  // true = keep image/document blocks, false = strip them, unset = ask the live /props
     model: model ? String(model) : null,  // model id sent upstream (for servers like Magnitude that reject unknown ids)
     key() {
       if (keyEnv && process.env[keyEnv]) return process.env[keyEnv].trim();
@@ -149,7 +149,7 @@ function srvProps(srv) {
         const j = JSON.parse(d);
         const n_ctx = j.default_generation_settings && j.default_generation_settings.n_ctx;
         // the served name (llama-server -a, Strata's model id) reads better than the file name (Strata's is its prepared trunk40-*.gguf)
-        resolve(n_ctx ? { n_ctx, model: j.model_alias || path.basename(String(j.model_path || 'model')).replace(/\.gguf$/i, '') } : null);
+        resolve(n_ctx ? { n_ctx, vision: !!(j.modalities && j.modalities.vision), model: j.model_alias || path.basename(String(j.model_path || 'model')).replace(/\.gguf$/i, '') } : null);
       } catch { resolve(null); }
     });
   }, () => resolve(null)));
@@ -183,7 +183,9 @@ function hoistSystemMessages(j) {
 // ("image input is not supported ... provide the mmproj"). There is no mmproj for a coder model,
 // so a single pasted screenshot or image-returning tool result would kill the whole request.
 // Replace such blocks with a text placeholder so the conversation continues (the model just can't
-// see the image). Opt a vision-capable server out with "vision": true in its config.json entry.
+// see the image). A server whose /props reports modalities.vision keeps its images; "vision": true/false in its
+// config.json entry overrides that (needed for servers without /props, e.g. Magnitude).
+const hasImages = (j) => /"type":"(image|document)"/.test(JSON.stringify([j.messages, j.system]));
 function stripImages(j) {
   let n = 0;
   const clean = (content) => {
@@ -631,7 +633,7 @@ const server = http.createServer(async (req, res) => {
           if (!/^~?anthropic\//.test(model)) hoistSystemMessages(j);
           const _srv = serverFor(model);
           if (_srv) { sanitizeContent(j); clampEffort(j); }
-          if (_srv && !_srv.vision) { const n = stripImages(j); if (n) log('stripped', n, 'image/document block(s) for text-only', model); }
+          if (_srv && hasImages(j) && !(_srv.vision !== null ? _srv.vision : ((await srvProps(_srv)) || {}).vision)) { const n = stripImages(j); if (n) log('stripped', n, 'image/document block(s) for text-only', model); }
           if (_srv && _srv.model) j.model = _srv.model;
           body = JSON.stringify(j);
         }
