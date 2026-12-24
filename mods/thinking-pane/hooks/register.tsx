@@ -35,6 +35,24 @@ let lastErr = ''
 // it (so they can read back over history); scrolling back to the bottom
 // resumes it. Starts pinned to the tail.
 let follow = true
+// Thinking that arrived while the reader was scrolled up. The buffer is capped
+// (KEEP_CHARS), so appending to it trims lines off the top and slides the text
+// under a fixed scroll offset: the pane would keep moving while being read. So
+// while paused, new text waits here and the pane stays frozen; it is appended
+// when the reader returns to the bottom.
+let held = ''
+
+// Append text to the pane and, if following, keep the view on the newest line.
+async function append($: EngineInterface, added: string) {
+  await update($, body, prev => (prev + added).slice(-KEEP_CHARS))
+  if (follow) {
+    try {
+      await $.ui.scroll({ in: PANE, to: 'end' })
+    } catch {
+      // no surface / pane closed — ignore; it catches up on reopen
+    }
+  }
+}
 
 // Reopen and focus the pane. Closing it (the surface's close, e.g. ctrl+x on its
 // tab) is enough; either command runs this to bring it back.
@@ -94,15 +112,12 @@ export const register: Register = on => {
       seen = size
       lastSeen = seen
       if (added === '') return
-      await update($, body, prev => (prev + added).slice(-KEEP_CHARS))
-      // Follow the tail unless the reader has scrolled up to review history.
-      if (follow) {
-        try {
-          await $.ui.scroll({ in: PANE, to: 'end' })
-        } catch {
-          // no surface / pane closed — ignore; it catches up on reopen
-        }
+      // Reader scrolled up: hold new text so the pane doesn't move under them.
+      if (!follow) {
+        held = (held + added).slice(-KEEP_CHARS)
+        return
       }
+      await append($, added)
     })
 
     return next(e)
@@ -120,6 +135,12 @@ export const register: Register = on => {
       // At (or within a row of) the bottom once the window's last visible row
       // reaches the tree's end.
       follow = e.offset + e.bodyRows >= e.contentRows - 1
+      // Back at the bottom: add what arrived while paused and resume tailing.
+      if (follow && held !== '') {
+        const added = held
+        held = ''
+        await append($, added)
+      }
     }
     return next(e)
   })
@@ -148,7 +169,9 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column">
         <Text dimColor>
-          {follow ? '● live — tailing' : '⏸ paused — End or scroll down to resume'}
+          {follow
+            ? '● live — tailing'
+            : '⏸ paused (new thinking held) — End or scroll to the bottom to resume'}
         </Text>
         <Box flexDirection="column" overflowY="scroll">
           {lines.map((line, i) => (
